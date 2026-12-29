@@ -1,0 +1,7 @@
+* text=auto
+*.uasset binary
+*.umap binary
+*.png binary
+*.pcm binary
+*.bin binary
+*.ashmesh binary
