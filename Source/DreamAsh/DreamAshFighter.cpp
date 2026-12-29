@@ -1138,6 +1138,11 @@ void ADreamAshFighter::StepFighterFrame(int32 RawDirX, int32 RawDirZ, uint16 Raw
 			if(bMoveHasConnected && PosXZ.Y>.5 && TryStartMove(CurrentMoveId=="jH"?"jHH":"jHHH"))
 			{
 				VelXZ={FacingSign*115.,FMath::Clamp(VelXZ.Y*.35,115.,285.)};
+				if(ActiveMove.Pattern=="HeelDrive" && Opponent && !Opponent->IsFloorPinned())
+				{
+					const double Target=Opponent->PosXZ.Y+Opponent->Spec.StandingHurtboxHalf.Y*1.50;
+					VelXZ.Y=FMath::Clamp((Target-PosXZ.Y)*12.+90.,-240.,1420.);
+				}
 				return;
 			}
 		}
@@ -1145,6 +1150,13 @@ void ADreamAshFighter::StepFighterFrame(int32 RawDirX, int32 RawDirZ, uint16 Raw
 	if(HeelTick>=0 && State==EFighterState::Attack && CurrentMoveId=="jHH") return;
 	if (ThrowTick>=0)
 	{
+		// Preserve a confirmed L2 until the grapple releases both fighters.
+		if(L2Window>0 && (Sample.PressedButtons&BTN_AltSuper))
+		{
+			FrozenInput=Sample;
+			FrozenInput.PressedButtons=BTN_AltSuper;
+			FrozenLifetime=1;
+		}
 		if (DetectDoubleTap(6,12) || DetectDoubleTap(4,12)) ThrowBuffer=12;
 		return;
 	}
@@ -1550,6 +1562,8 @@ void ADreamAshFighter::StepFighterFrame(int32 RawDirX, int32 RawDirZ, uint16 Raw
 		else if (ActiveMove.bAirMove || PosXZ.Y > 0.f)
 		{
 			VelXZ.Y -= Spec.GravityPerFrame;
+			if(ActiveMove.Pattern=="HeelDrive" && !bMoveHasConnected && StateFrame>=ActiveMove.StartupFrames)
+				VelXZ.Y=-435.;
 		}
 		else
 		{
@@ -1936,6 +1950,8 @@ void ADreamAshFighter::StepOffenseFrame(ADreamAshFighter* Opponent)
 	{
 		if(Parried)return;
 		bMoveHasConnected = true;
+		if(CurrentMoveId=="jH" && Spec.Moves.Contains("jHH") && !bMoveWasBlocked)
+			VelXZ.Y=FMath::Max(VelXZ.Y,290.);
 		if(ActiveMove.Pattern=="HeelDrive")
 		{
 			if(bMoveWasBlocked)
@@ -2030,6 +2046,17 @@ void ADreamAshFighter::EmitImpact(AshImpact::Kind Type,FVector2D Where,int32 Out
 	Event.offset=GuardOffset;
 	Event.projectile=bShot;
 	Impacts.Add(Event);
+}
+
+// The knockback drawings lean away from the standing head box. Match the
+// boot and the spark to the face on the same tick, including hitstop.
+static FVector2D HeelContact(const ADreamAshFighter& Victim, int Beat)
+{
+	if(Victim.IsProne())return Victim.GetWorldHeadHurtbox().CenterOffset+FVector2D(0.,10.);
+	const bool Reiju=Victim.Spec.Id==EDreamAshCharacterId::Reiju;
+	const double Lean=Reiju ? (Beat<5?23.:54.) : 29.;
+	const double Height=Reiju ? (Beat<5?213.:163.) : Victim.Spec.StandingHurtboxHalf.Y*1.81;
+	return Victim.PosXZ+FVector2D(-Victim.FacingSign*Lean,Height);
 }
 
 bool ADreamAshFighter::CheckAndResolveIncomingHitbox(
@@ -2128,7 +2155,9 @@ bool ADreamAshFighter::CheckAndResolveIncomingHitbox(
 	}
 	StormCarryTicks=PassFrames=ImpactPose=0;
 	if(Move.Pattern=="Quake" || Move.Pattern=="QuakeDive") LastWaveSerial=Move.CastSerial;
-	LastContact=WorldBoxCenterXZ;
+	LastContact=Move.Pattern=="HeelDrive"?HeelContact(*this,0):WorldBoxCenterXZ;
+	if(Move.Pattern=="Crosswind")LastContact=Attacker->PosXZ+FVector2D(98.*Attacker->FacingSign,158.);
+	if(Move.Pattern=="Downpour")LastContact=Attacker->PosXZ+FVector2D(105.*Attacker->FacingSign,44.);
 	using ImpactType=AshImpact::Kind;
 	const float Strength=Move.MoveId=="Riposte"?.73f:FMath::Clamp(.55f+Move.Damage*.00057f,.69f,1.36f);
 	const int32 Outward=bIsProjectile && FMath::Abs(WorldBoxCenterXZ.X-PosXZ.X)>10.
@@ -2579,6 +2608,9 @@ bool ADreamAshFighter::CheckAndResolveIncomingHitbox(
 		double LaunchZ = (Move.HitPushback.Y > 10.) ? Move.HitPushback.Y : 440.;
 		if(Move.Pattern=="Guillotine")LaunchZ=Move.HitPushback.Y;
 		if(bKeepArc || Move.Pattern=="Fuma")LaunchZ=VelXZ.Y;
+		// Keep the next cut at blade height while the attacker rises into the link.
+		if(Move.MoveId=="jH" && Attacker->Spec.Moves.Contains("jHH"))LaunchZ=125.;
+		if(Move.Pattern=="Crosswind")LaunchZ=45.;
 		const double Push=Move.HitPushback.X+(Move.MoveId=="6H"?85.*Repeats:0.);
 		VelXZ = FVector2D(-FacingSign * Push, LaunchZ);
 		
@@ -2623,7 +2655,7 @@ bool ADreamAshFighter::CheckAndResolveIncomingHitbox(
 	HitFlashAmount = 0.9f;
 	const auto Style=Move.Height==EAttackHeight::Throw ? ImpactType::Grip :
 		(bCounterHit || !GuardBreakReason.IsEmpty()) ? ImpactType::Counter : ImpactType::Strike;
-	if(!Mirror) EmitImpact(Style,LastContact,Outward,Strength,AttackInk,0,bIsProjectile);
+	if(!Mirror) EmitImpact(Style,LastContact,Outward,Move.Pattern=="HeelDrive"?.52f:Strength,AttackInk,0,bIsProjectile);
 	return true;
 }
 
@@ -3397,11 +3429,12 @@ void ADreamAshFighter::AdvanceHeel(ADreamAshFighter* Rival)
 		return;
 	}
 	const bool Land=Rival->State==EFighterState::Knockdown;
-	const FVector2D Foot=Rival->GetWorldHeadHurtbox().CenterOffset;
+	const FVector2D Foot=HeelContact(*Rival,Rival->StateFrame);
 	const double Target=Foot.X-FacingSign*(Land?75.:86.);
 	const double Blend=Land ? FMath::SmoothStep(1.,6.,double(HeelTick)) : 1.;
 	PosXZ.X=FMath::Clamp(FMath::Lerp(PosXZ.X,Target,Blend),-1020.,1020.);
-	PosXZ.Y=Land?0.:FMath::Max(6.,Foot.Y-10.);
+	PosXZ.Y=Land?0.:FMath::Max(6.,Foot.Y-9.);
+	SetActorLocation(FVector(PosXZ.X,0.,PosXZ.Y+148.));
 	if(!Land)
 	{
 		HeelTick=1;
@@ -3409,7 +3442,7 @@ void ADreamAshFighter::AdvanceHeel(ADreamAshFighter* Rival)
 	}
 	if(++HeelTick==2)
 	{
-		EmitImpact(AshImpact::Kind::Slam,Foot,FacingSign,1.24f,Spec.ThemeColor);
+		EmitImpact(AshImpact::Kind::Slam,Foot,FacingSign,.85f,Spec.ThemeColor);
 		if(GameModeRef){GameModeRef->AddCameraShake(2.4f);GameModeRef->AddHitstop(4);}
 	}
 	if(HeelTick==8)
@@ -3422,7 +3455,7 @@ void ADreamAshFighter::AdvanceHeel(ADreamAshFighter* Rival)
 		Stomp.Height=EAttackHeight::Low;
 		if(Rival->CheckAndResolveIncomingHitbox(this,Stomp,Foot,{51,31},false))
 		{
-			EmitImpact(AshImpact::Kind::Slam,Foot,FacingSign,1.85f,Spec.ThemeColor);
+			EmitImpact(AshImpact::Kind::Slam,Foot,FacingSign,1.18f,Spec.ThemeColor);
 			AshAudio::Play(this,TEXT("sfx_throw_slam"),.88f,.87f);
 			if(GameModeRef){GameModeRef->AddHitstop(9); GameModeRef->AddCameraShake(3.4f);}
 		}
